@@ -114,6 +114,9 @@ Each folder is a standalone Arduino sketch (`FolderName/FolderName.ino`), so any
 | `UDP-1` | UDP server controlling an RGB LED from `R,G,B` messages |
 | `client_server_gy87_press_temp` | UDP server returning live BMP180 readings on request |
 | `Python/client.py` | Python UDP client used with both sketches |
+| `gy87_9axis_serial` | Prints all 9 calibrated GY-87 axes to the Serial Monitor / Serial Plotter |
+| `gy87_9axis_udp` + `Python/gy87_calibration_client.py` | All 9 axes of the GY-87 (MPU6050 accelerometer + gyro, QMC5883L magnetometer) over Wi-Fi. A tabbed PyQtGraph app calibrates each sensor (6-position accelerometer, gyro zero offset, magnetometer min/max), sends the result to the board's EEPROM and shows live calibrated readings; it finds the board on the network if its IP changes |
+| `magnetometer_calibration_udp` + `Python/magnetometer_calibration_client.py` | QMC5883L compass on the GY-87. The PyQtGraph client collects raw readings over Wi-Fi, plots raw vs. calibrated X-Y/X-Z/Y-Z, computes hard/soft-iron offsets and scales, and sends them to the board, which saves them in EEPROM and reports its heading |
 
 ### 9. Python practice
 | File | Description |
