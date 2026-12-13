@@ -4,29 +4,33 @@
 // sends the result here. The board saves it in EEPROM and applies it to every reading.
 //
 // Requests (UDP packet to port 12345):
-//   "r"           -> 18 values: raw ax,ay,az (g), gx,gy,gz (deg/s), mx,my,mz (counts),
-//                    then the same 9 values calibrated
+//   "r"           -> 26 values:
+//                    raw ax,ay,az (g), gx,gy,gz (deg/s), mx,my,mz (counts), the same 9 calibrated,
+//                    roll, pitch, yaw fused, yaw magnetometer only, yaw gyro only (deg),
+//                    sensor ok (1/0), samples per second, board time (ms)
+//   "z"           -> "OK" (gyro-only yaw starts again from the fused yaw)
 //   "g"           -> 15 values: accOffset x3, accScale x3, gyroOffset x3, magOffset x3, magScale x3
 //   "c,<15 vals>" -> "OK" (applied and saved to EEPROM) or "ERR"   same order as "g"
 //   "x"           -> "OK" (calibration reset to offset 0 / scale 1 and saved)
 //   "?"           -> "GY87"  (discovery: the PC app broadcasts this to find the board's IP)
 // Calibrated = (raw - offset) * scale   (gyro: raw - offset)
 //
-// LED matrix: filling bars = connecting to Wi-Fi, scrolling IP = connected,
+// Orientation: the gyro turns the "up" and "magnetic field" directions from one sample to the
+// next (fast, smooth); the accelerometer and magnetometer slowly pull them back to the truth
+// (no drift). Yaw is computed from those two directions, so it is tilt compensated.
+//
+// LED matrix: big X = sensor not answering, filling bars = connecting to Wi-Fi, scrolling IP = connected,
 //             dot on a ring = running (dot points along the compass heading).
 
 #include <Wire.h>
 #include <WiFiS3.h>
 #include <EEPROM.h>
-#include <Adafruit_MPU6050.h>
-#include <Adafruit_Sensor.h>
-#include <QMC5883LCompass.h>
 #include "ArduinoGraphics.h"     // must come before Arduino_LED_Matrix.h
 #include "Arduino_LED_Matrix.h"
 #include "secrets.h"            // copy secrets.h.example to secrets.h and fill in your Wi-Fi
 
-Adafruit_MPU6050 mpu;
-QMC5883LCompass compass;
+const byte MPU_ADDR = 0x68;
+const byte QMC_ADDR = 0x0D;
 ArduinoLEDMatrix matrix;
 
 // ---------- Wi-Fi / UDP ----------
@@ -55,31 +59,45 @@ const uint32_t OLD_MAG_MAGIC = 0x4D414731;   // "MAG1"
 // ---------- Readings ----------
 float raw[9];          // ax ay az gx gy gz mx my mz
 float calibrated[9];
-float heading = NAN;
-const unsigned long SAMPLE_MS = 10;
+const unsigned long SAMPLE_MS = 5;
 unsigned long lastSample = 0;
+const float FIFO_DT = 0.005;     // the MPU6050 stores a sample every 5 ms in its own buffer
+
+// ---------- Sensor health ----------
+bool sensorOk = false;
+int failedReads = 0;
+byte lastMag[6];
+unsigned long lastMotionMs = 0, lastMagMs = 0;   // when each chip last gave new data
+unsigned long lastRecovery = 0;
+int sampleCount = 0, samplesPerSecond = 0;
+unsigned long lastRateMs = 0;
+
+// ---------- Orientation ----------
+const float ACC_TIME = 0.5;      // seconds for the accelerometer to correct roll/pitch
+const float MAG_TIME = 2.0;      // seconds for the magnetometer to correct yaw
+bool filterReady = false;
+float up[3], field[3];           // fused directions, seen from the sensor
+float fieldGyro[3];              // same as field but never corrected: shows pure gyro drift
+float roll = 0, pitch = 0, yaw = 0, yawMag = 0, yawGyro = 0;
+
+// Gyro zero drifts with temperature, so it is re-measured whenever the sensor lies still
+float gyroDrift[3] = {0, 0, 0};
+float gyroMean[3] = {0, 0, 0}, gyroVar = 100;
+float stillTime = 0;
 
 // ---------- Wi-Fi watchdog / LED matrix ----------
 const unsigned long WIFI_CHECK_MS = 5000;
 unsigned long lastWiFiCheck = 0;
 const unsigned long MATRIX_MS = 100;
 unsigned long lastMatrix = 0;
+unsigned long lastUdpPoll = 0;
 uint8_t frame[8][12];
 
 void setup() {
   Serial.begin(115200);
   matrix.begin();
 
-  Wire.begin();
-  if (!mpu.begin()) {
-    Serial.println("MPU6050 not found, check connections");
-  }
-  mpu.setAccelerometerRange(MPU6050_RANGE_2_G);
-  mpu.setGyroRange(MPU6050_RANGE_500_DEG);
-  mpu.setFilterBandwidth(MPU6050_BAND_21_HZ);
-  mpu.setI2CBypass(true);       // lets the R4 talk to the QMC5883L directly
-  compass.init();
-
+  recoverBus();
   loadCalibration();
   connectWiFi();
 }
@@ -89,7 +107,10 @@ void loop() {
     lastSample = millis();
     readSensors();
   }
-  checkUDP();
+  if (millis() - lastUdpPoll >= 10) {      // asking the Wi-Fi module takes time, so not every loop
+    lastUdpPoll = millis();
+    checkUDP();
+  }
 
   if (millis() - lastMatrix >= MATRIX_MS) {
     lastMatrix = millis();
@@ -108,28 +129,228 @@ void loop() {
 
 // ---------- Sensors ----------
 
+bool writeReg(byte dev, byte reg, byte value) {
+  Wire.beginTransmission(dev);
+  Wire.write(reg);
+  Wire.write(value);
+  return Wire.endTransmission() == 0;
+}
+
+bool readRegs(byte dev, byte reg, byte* buf, int n) {
+  Wire.beginTransmission(dev);
+  Wire.write(reg);
+  if (Wire.endTransmission(false) != 0) return false;
+  if ((int)Wire.requestFrom(dev, (byte)n) != n) return false;
+  for (int i = 0; i < n; i++) buf[i] = Wire.read();
+  return true;
+}
+
+bool initSensors() {
+  if (!writeReg(MPU_ADDR, 0x6B, 0x80)) return false;   // reset
+  delay(100);
+  bool ok = writeReg(MPU_ADDR, 0x6B, 0x01);            // wake up, clock from gyro
+  delay(50);
+  ok &= writeReg(MPU_ADDR, 0x19, 0x04);                // 200 samples per second
+  ok &= writeReg(MPU_ADDR, 0x1A, 0x04);                // 21 Hz filter
+  ok &= writeReg(MPU_ADDR, 0x1B, 0x08);                // gyro +-500 deg/s
+  ok &= writeReg(MPU_ADDR, 0x1C, 0x00);                // accelerometer +-2 g
+  ok &= writeReg(MPU_ADDR, 0x23, 0x78);                // store accelerometer + gyro in the FIFO
+  ok &= writeReg(MPU_ADDR, 0x6A, 0x44);                // empty the FIFO and start it
+  ok &= writeReg(MPU_ADDR, 0x37, 0x02);                // bypass: reach the QMC5883L directly
+  ok &= writeReg(QMC_ADDR, 0x0B, 0x01);
+  ok &= writeReg(QMC_ADDR, 0x09, 0x1D);                // continuous, 200 Hz, +-8 gauss
+  delay(20);
+  return ok;
+}
+
+// If the board resets in the middle of a message, a sensor can be left holding the data
+// line low, which blocks the whole bus. Clocking it by hand lets it finish and let go.
+void recoverBus() {
+  Wire.end();
+  pinMode(SDA, INPUT_PULLUP);
+  pinMode(SCL, INPUT_PULLUP);
+  delayMicroseconds(10);
+  for (int i = 0; i < 18 && digitalRead(SDA) == LOW; i++) {
+    digitalWrite(SCL, LOW);
+    pinMode(SCL, OUTPUT);
+    delayMicroseconds(10);
+    pinMode(SCL, INPUT_PULLUP);
+    delayMicroseconds(10);
+  }
+  digitalWrite(SDA, LOW);                              // stop condition
+  pinMode(SDA, OUTPUT);
+  delayMicroseconds(10);
+  pinMode(SDA, INPUT_PULLUP);
+  delayMicroseconds(10);
+  Wire.begin();
+  Wire.setClock(400000);
+  sensorOk = initSensors();
+  failedReads = 0;
+  lastMotionMs = lastMagMs = millis();
+  filterReady = false;
+  lastRecovery = millis();
+  Serial.println(sensorOk ? "Sensors started" : "Sensors not answering, check the wiring");
+}
+
+int16_t toInt(byte high, byte low) {
+  return (int16_t)((high << 8) | low);
+}
+
 void readSensors() {
-  sensors_event_t a, g, temp;
-  mpu.getEvent(&a, &g, &temp);
-  raw[0] = a.acceleration.x / 9.81;
-  raw[1] = a.acceleration.y / 9.81;
-  raw[2] = a.acceleration.z / 9.81;
-  raw[3] = g.gyro.x * 180.0 / PI;
-  raw[4] = g.gyro.y * 180.0 / PI;
-  raw[5] = g.gyro.z * 180.0 / PI;
-
-  compass.read();
-  raw[6] = compass.getX();
-  raw[7] = compass.getY();
-  raw[8] = compass.getZ();
-
+  if (!sensorOk) {
+    if (millis() - lastRecovery > 1000) recoverBus();
+    return;
+  }
+  // The FIFO keeps collecting while Wi-Fi keeps the board busy, so no rotation is missed
+  byte m[6], c[2], b[120];
+  bool ok = readRegs(QMC_ADDR, 0x00, m, 6) && readRegs(MPU_ADDR, 0x72, c, 2);
+  int bytes = ok ? (c[0] << 8) | c[1] : 0;
+  if (bytes >= 1008) {                     // full (over 0.4 s behind): samples were lost
+    writeReg(MPU_ADDR, 0x6A, 0x44);
+    filterReady = false;
+    return;
+  }
+  if (ok && memcmp(m, lastMag, 6) != 0) {
+    memcpy(lastMag, m, 6);
+    lastMagMs = millis();
+  }
   for (int i = 0; i < 3; i++) {
-    calibrated[i]     = (raw[i] - cal.accOffset[i]) * cal.accScale[i];
-    calibrated[i + 3] = raw[i + 3] - cal.gyroOffset[i];
+    if (!ok) break;
+    raw[i + 6] = toInt(m[2 * i + 1], m[2 * i]);
     calibrated[i + 6] = (raw[i + 6] - cal.magOffset[i]) * cal.magScale[i];
   }
-  heading = atan2(calibrated[7], calibrated[6]) * 180.0 / PI;
-  if (heading < 0) heading += 360.0;
+  int samples = bytes / 12;
+  while (ok && samples > 0) {
+    int n = min(samples, 10);
+    ok = readRegs(MPU_ADDR, 0x74, b, n * 12);
+    if (!ok) {                             // position in the FIFO is unknown now
+      writeReg(MPU_ADDR, 0x6A, 0x44);
+      break;
+    }
+    for (int k = 0; k < n; k++) useMotionSample(b + 12 * k);
+    samples -= n;
+    lastMotionMs = millis();
+  }
+
+  failedReads = ok ? 0 : failedReads + 1;
+  // A live sensor always has some noise, so a second without any change is a fault too
+  if (failedReads >= 5 || millis() - lastMotionMs > 1000 || millis() - lastMagMs > 1000) {
+    sensorOk = false;
+    Serial.println("Sensor stopped answering");
+  }
+}
+
+void useMotionSample(const byte* b) {
+  for (int i = 0; i < 3; i++) {
+    raw[i]     = toInt(b[2 * i], b[2 * i + 1]) / 16384.0;
+    raw[i + 3] = toInt(b[2 * i + 6], b[2 * i + 7]) / 65.5;
+    calibrated[i]     = (raw[i] - cal.accOffset[i]) * cal.accScale[i];
+    calibrated[i + 3] = raw[i + 3] - cal.gyroOffset[i] - gyroDrift[i];
+  }
+  updateOrientation(FIFO_DT);
+
+  sampleCount++;
+  if (millis() - lastRateMs >= 1000) {
+    samplesPerSecond = sampleCount * 1000L / (millis() - lastRateMs);
+    sampleCount = 0;
+    lastRateMs = millis();
+  }
+}
+
+// ---------- Orientation ----------
+
+float length(const float* v) {
+  return sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+}
+
+// Turn a direction by the gyro rates w (rad/s): dv/dt = v x w, seen from the sensor
+void rotateByGyro(float* v, const float* w, float dt) {
+  float d1[3], mid[3];
+  d1[0] = v[1] * w[2] - v[2] * w[1];
+  d1[1] = v[2] * w[0] - v[0] * w[2];
+  d1[2] = v[0] * w[1] - v[1] * w[0];
+  for (int i = 0; i < 3; i++) mid[i] = v[i] + d1[i] * dt / 2;
+  v[0] += (mid[1] * w[2] - mid[2] * w[1]) * dt;
+  v[1] += (mid[2] * w[0] - mid[0] * w[2]) * dt;
+  v[2] += (mid[0] * w[1] - mid[1] * w[0]) * dt;
+  float len = length(v);
+  if (len > 0) for (int i = 0; i < 3; i++) v[i] /= len;
+}
+
+void pullTowards(float* v, const float* target, float amount) {
+  float len = length(target);
+  if (len < 0.01) return;
+  for (int i = 0; i < 3; i++) v[i] += (target[i] / len - v[i]) * amount;
+  len = length(v);
+  if (len > 0) for (int i = 0; i < 3; i++) v[i] /= len;
+}
+
+// Compass heading of the sensor's X axis (0-360, clockwise from magnetic north), at any tilt
+float yawFrom(const float* u, const float* m) {
+  float east[3] = {m[1] * u[2] - m[2] * u[1], m[2] * u[0] - m[0] * u[2], m[0] * u[1] - m[1] * u[0]};
+  float northX = u[1] * east[2] - u[2] * east[1];
+  float h = atan2(east[0], northX) * 180.0 / PI;
+  return h < 0 ? h + 360.0 : h;
+}
+
+void trackGyroDrift(const float* g, float accLen, float dt) {
+  float k = min(dt / 0.5, 1.0);
+  float change = 0;
+  for (int i = 0; i < 3; i++) {
+    float d = g[i] - gyroMean[i];
+    gyroMean[i] += d * k;
+    change += d * d;
+  }
+  gyroVar += (change - gyroVar) * k;
+  bool still = gyroVar < 0.1 && length(gyroMean) < 2.0 && fabs(accLen - 1.0) < 0.08;
+  stillTime = still ? stillTime + dt : 0;
+  if (stillTime > 2.0) {
+    for (int i = 0; i < 3; i++) {
+      float step = gyroMean[i] * min(dt / 3.0, 1.0);
+      gyroDrift[i] += step;
+      gyroMean[i] -= step;
+    }
+  }
+}
+
+void restartFilter() {                     // after the calibration changed
+  filterReady = false;
+  for (int i = 0; i < 3; i++) gyroDrift[i] = gyroMean[i] = 0;
+  gyroVar = 100;
+  stillTime = 0;
+}
+
+void updateOrientation(float dt) {
+  const float* a = calibrated;
+  const float* g = calibrated + 3;
+  const float* m = calibrated + 6;
+  float accLen = length(a), magLen = length(m);
+
+  if (!filterReady) {                      // first sample: start from the measured directions
+    for (int i = 0; i < 3; i++) { up[i] = a[i]; field[i] = m[i]; }
+    pullTowards(up, a, 1);
+    pullTowards(field, m, 1);
+    memcpy(fieldGyro, field, sizeof(field));
+    filterReady = true;
+  } else {
+    trackGyroDrift(g, accLen, dt);
+    float w[3] = {g[0] * (float)DEG_TO_RAD, g[1] * (float)DEG_TO_RAD, g[2] * (float)DEG_TO_RAD};
+    rotateByGyro(up, w, dt);
+    rotateByGyro(field, w, dt);
+    rotateByGyro(fieldGyro, w, dt);
+
+    // Trust the accelerometer less while shaking, the magnetometer less near metal/motors
+    float accTrust = fabs(accLen - 1.0) < 0.1 ? 1.0 : 0.1;
+    float magTrust = fabs(magLen - 1.0) < 0.2 ? 1.0 : 0.1;
+    pullTowards(up, a, min(dt / ACC_TIME, 1.0) * accTrust);
+    pullTowards(field, m, min(dt / MAG_TIME, 1.0) * magTrust);
+  }
+
+  roll  = atan2(up[1], up[2]) * 180.0 / PI;
+  pitch = atan2(-up[0], sqrt(up[1] * up[1] + up[2] * up[2])) * 180.0 / PI;
+  yaw = yawFrom(up, field);
+  yawMag = yawFrom(a, m);                  // accelerometer + magnetometer only, no gyro
+  yawGyro = yawFrom(up, fieldGyro);
 }
 
 // ---------- Calibration storage ----------
@@ -204,7 +425,10 @@ String calibrationString() {
 String readingString() {
   String s;
   for (int i = 0; i < 9; i++) s += String(raw[i], i < 3 ? 4 : (i < 6 ? 3 : 0)) + ",";
-  for (int i = 0; i < 9; i++) s += String(calibrated[i], i < 6 ? 4 : 4) + (i < 8 ? "," : "");
+  for (int i = 0; i < 9; i++) s += String(calibrated[i], 4) + ",";
+  s += String(roll, 2) + "," + String(pitch, 2) + "," + String(yaw, 2) + ",";
+  s += String(yawMag, 2) + "," + String(yawGyro, 2) + ",";
+  s += String(sensorOk ? 1 : 0) + "," + String(samplesPerSecond) + "," + String(millis());
   return s;
 }
 
@@ -252,7 +476,9 @@ void reply(const String& msg) {
 }
 
 void checkUDP() {
-  while (udp.parsePacket()) {
+  // One request per call: answering takes ~50 ms, so with "while" here a fast client
+  // could keep the board answering forever and the sensors would never be read
+  if (udp.parsePacket()) {
     int len = udp.read(myPacket, sizeof(myPacket) - 1);
     if (len < 0) len = 0;
     myPacket[len] = 0;
@@ -270,14 +496,19 @@ void checkUDP() {
       Calibration incoming = cal;
       if (parseCalibration(rqt, incoming)) {
         cal = incoming;
+        restartFilter();
         saveCalibration();
         Serial.println("New calibration received and saved");
         reply("OK");
       } else {
         reply("ERR");
       }
+    } else if (rqt == "z") {
+      memcpy(fieldGyro, field, sizeof(field));
+      reply("OK");
     } else if (rqt == "x") {
       setDefaultCalibration();
+      restartFilter();
       saveCalibration();
       Serial.println("Calibration reset");
       reply("OK");
@@ -313,14 +544,17 @@ void drawConnecting(int attempt) {
 
 void drawHeading() {
   memset(frame, 0, sizeof(frame));
+  if (!sensorOk) {
+    for (int i = 0; i < 8; i++) frame[i][i + 2] = frame[i][9 - i] = 1;   // X = sensor fault
+    matrix.renderBitmap(frame, 8, 12);
+    return;
+  }
   frame[3][5] = frame[3][6] = frame[4][5] = frame[4][6] = 1;
-  if (!isnan(heading)) {
-    float r = heading * PI / 180.0;
-    for (float len = 1.5; len <= 3.6; len += 0.7) {
-      int col = round(5.5 + len * sin(r));
-      int row = round(3.5 - len * cos(r));
-      if (row >= 0 && row < 8 && col >= 0 && col < 12) frame[row][col] = 1;
-    }
+  float r = yaw * PI / 180.0;
+  for (float len = 1.5; len <= 3.6; len += 0.7) {
+    int col = round(5.5 + len * sin(r));
+    int row = round(3.5 - len * cos(r));
+    if (row >= 0 && row < 8 && col >= 0 && col < 12) frame[row][col] = 1;
   }
   matrix.renderBitmap(frame, 8, 12);
 }

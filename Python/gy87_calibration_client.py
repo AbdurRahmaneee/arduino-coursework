@@ -6,6 +6,9 @@
 #   Magnetometer tab:  press "Start collecting" and rotate the sensor slowly in every direction.
 #   Then press "Send to Arduino": the board saves everything in EEPROM.
 #   Live tab:          the board's calibrated readings, to check the result.
+#   Roll Pitch Yaw tab: one graph each for the fused angles.
+#   Orientation tab:   roll, pitch and yaw. Compares yaw from the magnetometer only, from the
+#                      gyro only, and the board's fusion of both.
 #
 # Run:  python gy87_calibration_client.py              (uses HOST below)
 #       python gy87_calibration_client.py 192.168.1.50 (IP from the LED matrix / Serial Monitor)
@@ -24,16 +27,17 @@ import numpy as np
 import pyqtgraph as pg
 from PyQt5.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
                              QGridLayout, QLabel, QPushButton, QGroupBox, QTabWidget, QFileDialog)
-from PyQt5.QtCore import QTimer
+from PyQt5.QtCore import QTimer, Qt
 
 HOST = "192.168.10.43"   # Arduino's IP (scrolls on the LED matrix); found automatically if it changes
 PORT = 12345             # Must match PORT in the Arduino sketch
-POLL_MS = 50             # 20 readings a second
+POLL_MS = 10             # How often to look for a reply; the next request is sent once it is in
+REPLY_TIMEOUT = 0.3      # Ask again if a reply got lost (the board needs ~60 ms per reply)
 PLOT_MS = 200            # Redraw plots 5 times a second
-HISTORY = 200            # Points on the live graphs (200 x 50 ms = 10 s)
+HISTORY = 200            # Points on the live graphs (about 12 s)
 MAX_MAG_SAMPLES = 6000
-ACC_CAPTURE = 20         # Samples averaged per accelerometer position (1 s)
-GYRO_CAPTURE = 60        # Samples averaged for the gyro offset (3 s)
+ACC_CAPTURE = 20         # Samples averaged per accelerometer position (about 1 s)
+GYRO_CAPTURE = 60        # Samples averaged for the gyro offset (about 4 s)
 CAL_FILE = "gy87_calibration.json"
 
 if len(sys.argv) > 1:
@@ -74,6 +78,11 @@ connected = False
 lastReply = time.monotonic()
 replyCount = 0
 live = [deque(maxlen=HISTORY) for _ in range(9)]
+orient = None                   # roll, pitch, yaw fused, yaw magnetometer, yaw gyro (deg)
+orientHist = [deque(maxlen=HISTORY) for _ in range(5)]
+sensorOk = True
+boardRate = 0                   # sensor samples per second on the board
+waitingSince = None             # when the unanswered request was sent
 
 
 def mergedCal():
@@ -84,6 +93,10 @@ def mergedCal():
 
 
 # ---------- Window ----------
+# Without these, Windows display scaling (125 %, 150 %) draws the graph axes and
+# grid smaller than the curves
+QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
+QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
 app = QApplication([])
 window = QMainWindow()
 window.setWindowTitle(f"GY-87 Calibration - {HOST}:{PORT}")
@@ -109,6 +122,12 @@ mainLayout.addLayout(topRow)
 
 tabs = QTabWidget()
 mainLayout.addWidget(tabs)
+
+
+def compactLegend(plot):
+    """Small one-row X/Y/Z legend in the top-right corner, see-through so it hides nothing."""
+    return plot.addLegend(offset=(-5, 2), colCount=3, labelTextSize="8pt",
+                          brush=pg.mkBrush(0, 0, 0, 120), verSpacing=-6, horSpacing=12)
 
 
 def resultGrid(title, columns):
@@ -149,10 +168,55 @@ for row, (title, unit) in enumerate((("Accelerometer", "g"), ("Gyroscope", "deg/
                                      ("Magnetometer", "calibrated"))):
     p = liveGraphs.addPlot(row=row, col=0, title=f"{title} ({unit}) - calibrated by the board")
     p.showGrid(x=True, y=True, alpha=0.3)
-    p.addLegend(offset=(10, 5))
+    compactLegend(p)
     for i in range(3):
         liveCurves.append(p.plot(pen=pg.mkPen(COLORS[i], width=2), name=AXES[i]))
 tabs.addTab(liveTab, "Live")
+
+# ----- Roll / pitch / yaw tab -----
+rpyTab = QWidget()
+rpyLayout = QVBoxLayout(rpyTab)
+rpyGraphs = pg.GraphicsLayoutWidget()
+rpyLayout.addWidget(rpyGraphs)
+rpyPlots, rpyCurves = [], []
+for row, name in enumerate(("Roll", "Pitch", "Yaw")):
+    p = rpyGraphs.addPlot(row=row, col=0, title=name)
+    p.showGrid(x=True, y=True, alpha=0.3)
+    p.setLabel("left", "deg")
+    p.getViewBox().setLimits(minYRange=10)   # don't zoom in on noise when lying still
+    rpyPlots.append(p)
+    rpyCurves.append(p.plot(pen=pg.mkPen(COLORS[row], width=2)))
+tabs.addTab(rpyTab, "Roll Pitch Yaw")
+
+# ----- Orientation tab -----
+orientTab = QWidget()
+orientLayout = QVBoxLayout(orientTab)
+orientLayout.addWidget(instructions(
+    "<b>Fused</b> yaw follows the gyro for quick turns and the magnetometer in the long run. "
+    "<b>Magnetometer only</b> is noisy and jumps when shaken. <b>Gyro only</b> is smooth but "
+    "slowly drifts away. Turn the sensor quickly, shake it, and leave it to compare them."))
+orientLabel = QLabel("--")
+orientLabel.setStyleSheet("font-size: 22px; font-weight: bold; padding: 4px;")
+orientLayout.addWidget(orientLabel)
+yawLabel = QLabel("--")
+yawLabel.setStyleSheet("font-size: 14px; padding: 4px;")
+orientLayout.addWidget(yawLabel)
+gyroYawBtn = QPushButton("Restart gyro-only yaw from fused yaw")
+gyroYawBtn.setMinimumHeight(32)
+orientLayout.addWidget(gyroYawBtn)
+orientGraphs = pg.GraphicsLayoutWidget()
+orientLayout.addWidget(orientGraphs, 1)
+p = orientGraphs.addPlot(row=0, col=0, title="Yaw (deg, 0 = magnetic north, can run past 360)")
+p.showGrid(x=True, y=True, alpha=0.3)
+compactLegend(p)
+yawCurves = [p.plot(pen=pg.mkPen(c, width=w), name=n) for c, w, n in
+             (("#d62728", 1, "Magnetometer only"), ("#2ca02c", 2, "Gyro only"), ("#4da3ff", 3, "Fused"))]
+p = orientGraphs.addPlot(row=1, col=0, title="Roll and pitch (deg)")
+p.showGrid(x=True, y=True, alpha=0.3)
+compactLegend(p)
+tiltCurves = [p.plot(pen=pg.mkPen(c, width=2), name=n) for c, n in
+              (("#d62728", "Roll"), ("#2ca02c", "Pitch"))]
+tabs.addTab(orientTab, "Orientation")
 
 # ----- Accelerometer tab -----
 accTab = QWidget()
@@ -192,13 +256,13 @@ gyroTab = QWidget()
 gyroLayout = QVBoxLayout(gyroTab)
 gyroLayout.addWidget(instructions(
     "A gyro that is not moving should read 0 deg/s, but every chip has a small offset. Put the "
-    "sensor down, <b>don't touch it or the table</b>, and press <b>Measure offset</b> (3 seconds)."))
+    "sensor down, <b>don't touch it or the table</b>, and press <b>Measure offset</b> (4 seconds)."))
 gyroBtn = QPushButton("Measure offset")
 gyroBtn.setMinimumHeight(40)
 gyroLayout.addWidget(gyroBtn)
 gyroPlot = pg.PlotWidget(title="Raw gyro (deg/s)")
 gyroPlot.showGrid(x=True, y=True, alpha=0.3)
-gyroPlot.addLegend()
+compactLegend(gyroPlot)
 gyroRawCurves = [gyroPlot.plot(pen=pg.mkPen(COLORS[i], width=2), name=AXES[i]) for i in range(3)]
 gyroRawHist = [deque(maxlen=HISTORY) for _ in range(3)]
 gyroLayout.addWidget(gyroPlot, 1)
@@ -259,6 +323,28 @@ def computeAcc():
     return (mx + mn) / 2, 2 / (mx - mn), mn, mx
 
 
+def fitMag(a):
+    """Best-fitting ellipsoid through all samples (offset and scale per axis), ignoring outliers.
+    Returns None if the samples don't cover enough directions for a reliable fit."""
+    x = a / 1000.0                           # keeps the numbers near 1 for the solver
+    keep = np.ones(len(x), bool)
+    for _ in range(5):
+        if keep.sum() < 50:
+            return None
+        k = x[keep]
+        params, _, rank, _ = np.linalg.lstsq(np.hstack([k ** 2, k]), np.ones(len(k)), rcond=None)
+        A, B = params[:3], params[3:]
+        if rank < 6 or np.any(A == 0):
+            return None
+        centre = -B / (2 * A)
+        q = A / (1 + np.sum(A * centre ** 2))
+        if np.any(q <= 0):
+            return None
+        error = np.abs(np.linalg.norm((x - centre) * np.sqrt(q), axis=1) - 1)
+        keep = error < max(3 * error[keep].std(), 0.02)
+    return centre * 1000, np.sqrt(q) / 1000
+
+
 def computeMag():
     if len(magSamples) < 20:
         return None
@@ -266,7 +352,12 @@ def computeMag():
     mx, mn = a.max(axis=0), a.min(axis=0)
     if np.any(mx - mn <= 0):
         return None
-    return (mx + mn) / 2, 2 / (mx - mn), mn, mx
+    offset, scale = (mx + mn) / 2, 2 / (mx - mn)
+    fit = fitMag(a)
+    # Use the fit only where it roughly agrees with min/max; it can go wild on poor coverage
+    if fit and np.all(np.abs(fit[0] - offset) * scale < 0.2) and np.all(np.abs(fit[1] / scale - 1) < 0.2):
+        offset, scale = fit
+    return offset, scale, mn, mx
 
 
 # ---------- Actions ----------
@@ -315,7 +406,7 @@ def startGyroCapture():
     if capture:
         return
     capture = {"kind": "gyro", "data": []}
-    statusLabel.setText("Measuring gyro offset - don't touch anything (3 s)...")
+    statusLabel.setText("Measuring gyro offset - don't touch anything (4 s)...")
 
 
 def finishGyroCapture(data):
@@ -392,6 +483,7 @@ def loadFile():
 
 
 readBtn.clicked.connect(lambda: send("g"))
+gyroYawBtn.clicked.connect(lambda: send("z"))
 sendBtn.clicked.connect(sendCalibration)
 resetBtn.clicked.connect(lambda: send("x"))
 saveBtn.clicked.connect(saveFile)
@@ -406,6 +498,7 @@ magClearBtn.clicked.connect(clearMag)
 # ---------- Networking ----------
 def handleReply(text, addr):
     global boardCal, lastReply, replyCount, connected, lastRaw, lastCal, capture, HOST
+    global orient, sensorOk, boardRate, waitingSince
     if text == "GY87":                       # answer to a discovery broadcast
         if addr[0] != HOST:
             HOST = addr[0]
@@ -422,12 +515,26 @@ def handleReply(text, addr):
         send("g")
     parts = text.split(",")
 
-    if len(parts) == 18:                     # reading: 9 raw + 9 calibrated
+    if len(parts) == 18:                     # sketch from before the yaw fusion
+        waitingSince = None
+        statusLabel.setText("The board runs an old sketch - upload gy87_9axis_udp again")
+
+    elif len(parts) == 26:                   # 9 raw, 9 calibrated, 5 angles, ok, rate, time
+        waitingSince = None
         try:
             v = [float(p) for p in parts]
         except ValueError:
             return
-        lastRaw, lastCal = np.array(v[:9]), np.array(v[9:])
+        if not v[23]:                        # old values: never plot or calibrate with them
+            sensorOk, capture = False, None
+            statusLabel.setText("SENSOR NOT ANSWERING - check the GY-87 wires (the board keeps retrying)")
+            return
+        if not sensorOk:
+            sensorOk = True
+            statusLabel.setText("Sensor is working again")
+        lastRaw, lastCal, orient, boardRate = np.array(v[:9]), np.array(v[9:18]), v[18:23], v[24]
+        for i in range(5):
+            orientHist[i].append(orient[i])
         for i in range(9):
             live[i].append(lastCal[i])
         for i in range(3):
@@ -451,22 +558,24 @@ def handleReply(text, addr):
         refreshTables()
 
     elif text == "OK":
-        statusLabel.setText("Arduino: OK (saved to EEPROM)")
+        statusLabel.setText("Arduino: OK")
         send("g")
     else:
         statusLabel.setText(f"Arduino: {text}")
 
 
 def poll():
-    global connected, lastDiscovery
+    global connected, lastDiscovery, waitingSince
     while True:
         try:
             data, addr = mySocket.recvfrom(1024)
         except (BlockingIOError, ConnectionResetError, OSError):
             break
         handleReply(data.decode(errors="ignore").strip(), addr)
-    send("r")
     now = time.monotonic()
+    if waitingSince is None or now - waitingSince > REPLY_TIMEOUT:
+        waitingSince = now
+        send("r")
     if now - lastReply > 2.0:
         connected = False
         statusLabel.setText(f"No reply from {HOST}:{PORT} - searching the network for the board...")
@@ -512,12 +621,27 @@ def redraw():
 
     if lastCal is not None:
         a, g, m = lastCal[0:3], lastCal[3:6], lastCal[6:9]
-        roll = math.degrees(math.atan2(a[1], a[2]))
-        pitch = math.degrees(math.atan2(-a[0], math.hypot(a[1], a[2])))
-        heading = math.degrees(math.atan2(m[1], m[0])) % 360
+        roll, pitch, yaw, yawMag, yawGyro = orient
+        mLen = np.linalg.norm(m)
+        warning = "    MAGNETIC INTERFERENCE" if abs(mLen - 1) > 0.2 else ""
         liveInfo.setText(f"|a| = {np.linalg.norm(a):.3f} g    |gyro| = {np.linalg.norm(g):.2f} deg/s    "
-                         f"|m| = {np.linalg.norm(m):.3f}    roll {roll:+.1f}°   pitch {pitch:+.1f}°   "
-                         f"heading {heading:.1f}°")
+                         f"|m| = {mLen:.3f}{warning}    {boardRate:.0f} samples/s")
+        orientLabel.setText(f"Roll {roll:+.1f}°     Pitch {pitch:+.1f}°     Yaw {yaw:.1f}°")
+        yawLabel.setText(f"Magnetometer only {yawMag:.1f}°     Gyro only {yawGyro:.1f}°     "
+                         f"Fused {yaw:.1f}°" +
+                         ("     Magnetic interference: move away from metal, or recalibrate" if warning else ""))
+        # Unwrap so a turn past north is a smooth line instead of a 360 -> 0 jump
+        fused = np.degrees(np.unwrap(np.radians(list(orientHist[2]))))
+        for curve, hist in ((yawCurves[0], orientHist[3]), (yawCurves[1], orientHist[4])):
+            curve.setData(fused + (np.array(hist) - fused + 180) % 360 - 180)
+        yawCurves[2].setData(fused)
+        tiltCurves[0].setData(list(orientHist[0]))
+        tiltCurves[1].setData(list(orientHist[1]))
+        for i, values in enumerate((list(orientHist[0]), list(orientHist[1]), fused)):
+            rpyCurves[i].setData(values)
+        rpyPlots[0].setTitle(f"Roll  {roll:+.1f}°", size="14pt")
+        rpyPlots[1].setTitle(f"Pitch  {pitch:+.1f}°", size="14pt")
+        rpyPlots[2].setTitle(f"Yaw  {yaw:.1f}°   (0 = magnetic north, the graph can run past 360)", size="14pt")
         r = lastRaw
         accRawLabel.setText(f"Raw: X {r[0]:+.3f} g    Y {r[1]:+.3f} g    Z {r[2]:+.3f} g")
 
